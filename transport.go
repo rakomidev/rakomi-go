@@ -81,10 +81,12 @@ func (t *transport) get(ctx context.Context, url string) (*answer, error) {
 
 // post sends one form. notSent reports, for an error, that the form was certainly not sent.
 func (t *transport) post(ctx context.Context, url string, header http.Header, form string) (_ *answer, notSent bool, _ error) {
-	var connected atomic.Bool
+	var asked, connected atomic.Bool
 	if t.traced {
-		// GotConn comes once the connection is ready, its TLS handshake included, and before anything is written.
+		// GetConn comes when the transport looks for a connection, GotConn once one is ready, its TLS handshake included,
+		// and before anything is written. A protocol registered with the transport may report neither.
 		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			GetConn: func(string) { asked.Store(true) },
 			GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
 		})
 	}
@@ -98,7 +100,7 @@ func (t *transport) post(ctx context.Context, url string, header http.Header, fo
 	request.Header.Set("User-Agent", userAgent)
 	response, err := t.client.Do(request)
 	if err != nil {
-		return nil, errors.Is(err, ErrNotSent) || t.traced && !connected.Load(), err
+		return nil, errors.Is(err, ErrNotSent) || asked.Load() && !connected.Load(), err
 	}
 	got, err := readAnswer(response)
 	return got, false, err

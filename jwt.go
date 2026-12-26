@@ -58,8 +58,12 @@ func parseKey(jwk map[string]any) *verifyingKey {
 	if use := jwk["use"]; use != nil && use != "sig" {
 		return nil
 	}
+	// nil when it is not base64url: DecodeString returns what it read before the error.
 	member := func(name string) []byte {
-		value, _ := decodeBase64URL(text(jwk, name))
+		value, err := decodeBase64URL(text(jwk, name))
+		if err != nil {
+			return nil
+		}
 		return value
 	}
 	alg := text(jwk, "alg")

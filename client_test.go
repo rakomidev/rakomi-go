@@ -774,6 +774,35 @@ func TestWeakRSAKeysAreNotUsed(t *testing.T) {
 	}
 }
 
+func TestAKeyWithAMemberThatIsNotBase64URLIsNotUsed(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	point, _ := key.PublicKey.Bytes()
+	for _, jwk := range []map[string]any{
+		rsaJWK("k", "RS256", &testKey().PublicKey),
+		{"kty": "EC", "crv": "P-256", "alg": "ES256", "x": b64(point[1:33]), "y": b64(point[33:])},
+	} {
+		if parseKey(jwk) == nil {
+			t.Fatal("the key itself is not usable")
+		}
+		for _, name := range []string{"n", "e", "x", "y"} {
+			value, present := jwk[name]
+			if !present {
+				continue
+			}
+			for _, suffix := range []string{"!!", "=", "\n"} {
+				jwk[name] = value.(string) + suffix
+				if parseKey(jwk) != nil {
+					t.Errorf("%s followed by %q is usable", name, suffix)
+				}
+			}
+			jwk[name] = value
+		}
+	}
+}
+
 // ── callback, URLs ───────────────────────────────────────────────────────────────────────────────────────────────
 
 func TestACallbackThatRepeatsAParameterIsRefused(t *testing.T) {
@@ -933,6 +962,21 @@ func TestARequestThatWasNotSentKeepsTheToken(t *testing.T) {
 	})})
 	_, err = client.RefreshToken(context.Background(), "rt1", "")
 	wantCode(t, err, CodeRefreshOutcomeUnknown)
+}
+
+func TestAnotherProtocolOfAnHTTPTransportIsALostAnswer(t *testing.T) {
+	s := newIssuer()
+	s.token = func(url.Values) (*http.Response, error) { return nil, errors.New("sent, then lost") }
+	// It hands every https request to the other round tripper, which reports no connection.
+	transport := &http.Transport{}
+	transport.RegisterProtocol("https", s)
+	client := s.client(t)
+	client.http = newTransport(&http.Client{Transport: transport})
+	_, err := client.RefreshToken(context.Background(), "rt1", "")
+	wantCode(t, err, CodeRefreshOutcomeUnknown)
+	if got := s.count("token"); got != 2 {
+		t.Errorf("%d requests", got)
+	}
 }
 
 func TestADocumentHasToFitAndToArriveInTime(t *testing.T) {

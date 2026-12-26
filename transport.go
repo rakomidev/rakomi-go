@@ -80,7 +80,7 @@ func (t *transport) get(ctx context.Context, url string) (*answer, error) {
 }
 
 // post sends one form. notSent reports, for an error, that the form was certainly not sent.
-func (t *transport) post(ctx context.Context, url string, header http.Header, form string) (_ *answer, notSent bool, _ error) {
+func (t *transport) post(ctx context.Context, url string, header http.Header, form string) (*answer, *postError) {
 	var asked, connected atomic.Bool
 	if t.traced {
 		// GetConn comes when the transport looks for a connection, GotConn once one is ready, its TLS handshake included,
@@ -92,7 +92,7 @@ func (t *transport) post(ctx context.Context, url string, header http.Header, fo
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(form))
 	if err != nil {
-		return nil, true, err
+		return nil, &postError{notSent: true, cause: err}
 	}
 	request.Header = header.Clone()
 	request.Header.Set("Accept", "application/json")
@@ -100,10 +100,36 @@ func (t *transport) post(ctx context.Context, url string, header http.Header, fo
 	request.Header.Set("User-Agent", userAgent)
 	response, err := t.client.Do(request)
 	if err != nil {
-		return nil, errors.Is(err, ErrNotSent) || asked.Load() && !connected.Load(), err
+		return nil, &postError{
+			notSent: errors.Is(err, ErrNotSent) || asked.Load() && !connected.Load(),
+			cause:   safeCause(err, asked.Load()),
+		}
 	}
 	got, err := readAnswer(response)
-	return got, false, err
+	if err != nil {
+		return nil, &postError{cause: safeCause(err, asked.Load())}
+	}
+	return got, nil
+}
+
+// postError is a form without an answer.
+type postError struct {
+	notSent bool
+	cause   error
+}
+
+// safeCause is the part of a failure that cannot quote the form. Only the errors of an *http.Transport that looked for a
+// connection itself are kept whole: any other round tripper may put anything in its error.
+func safeCause(err error, own bool) error {
+	for _, known := range []error{context.Canceled, context.DeadlineExceeded, ErrNotSent, errTooLarge} {
+		if errors.Is(err, known) {
+			return known
+		}
+	}
+	if own {
+		return err
+	}
+	return nil
 }
 
 // readAnswer reads the whole answer: one that is cut short or too large is an error.

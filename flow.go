@@ -7,7 +7,6 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -503,29 +502,15 @@ func (c *Client) post(ctx context.Context, endpoint string, form url.Values, tim
 		pair := url.QueryEscape(c.clientID) + ":" + url.QueryEscape(c.secret)
 		header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(pair)))
 	}
-	got, notSent, err := c.http.post(ctx, endpoint, header, fields.Encode())
-	if err == nil {
+	got, failed := c.http.post(ctx, endpoint, header, fields.Encode())
+	if failed == nil {
 		return got, false, nil
 	}
 	message := "no answer arrived from the authorization server"
-	if notSent {
+	if failed.notSent {
 		message = "the request was not sent to the authorization server"
 	}
-	return nil, notSent, newError(CodeNetworkError, "%s", message).because(c.http.safeCause(err))
-}
-
-// safeCause is the part of a failure that cannot quote the form: a transport of the caller's own may put anything in
-// its error.
-func (t *transport) safeCause(err error) error {
-	for _, known := range []error{context.Canceled, context.DeadlineExceeded, ErrNotSent, errTooLarge} {
-		if errors.Is(err, known) {
-			return known
-		}
-	}
-	if t.traced {
-		return err
-	}
-	return nil
+	return nil, failed.notSent, newError(CodeNetworkError, "%s", message).because(failed.cause)
 }
 
 func (c *Client) tokenAnswer(ctx context.Context, got *answer, nonce string, refresh bool) (*Tokens, error) {

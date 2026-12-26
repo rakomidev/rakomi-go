@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -950,6 +951,10 @@ func TestARequestThatWasNotSentKeepsTheToken(t *testing.T) {
 	client.http = newTransport(nil)
 	_, err := client.RefreshToken(context.Background(), "rt1", "")
 	wantCode(t, err, CodeNetworkError)
+	var untrusted *tls.CertificateVerificationError
+	if !errors.As(err, &untrusted) {
+		t.Errorf("the reason is lost: %v", err)
+	}
 	// Nothing listens any more: the connection is refused.
 	client.http = trusted
 	s.Close()
@@ -1047,6 +1052,11 @@ func TestAnErrorOfTheCallersTransportIsNotQuoted(t *testing.T) {
 		t.Error("the cause is lost")
 	}
 	s.token = func(form url.Values) (*http.Response, error) { return nil, errors.New("sent " + form.Encode()) }
+	_ = exchange()
+	// Nor is one of another protocol that an *http.Transport hands the request to.
+	transport := &http.Transport{}
+	transport.RegisterProtocol("https", s)
+	client.http = newTransport(&http.Client{Transport: transport})
 	_ = exchange()
 }
 

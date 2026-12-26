@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest Go the module declares (the go line of go.mod), and the newest release.
+        go: [go1.26.0, go1.27.5]
+    env:
+      GOTOOLCHAIN: ${{ matrix.go }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: The toolchain is the one asked for
+        env:
+          WANTED: ${{ matrix.go }}
+        run: |
+          set -euo pipefail
+          test "$(go env GOVERSION)" = "${WANTED}"
+
+      - name: Format
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "${unformatted}" ]; then
+            echo "ERROR: not formatted with gofmt:"
+            echo "${unformatted}"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: The module file is tidy
+        run: go mod tidy -diff
+
+      - name: Test
+        run: go test -race -count=1 ./...

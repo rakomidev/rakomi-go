@@ -1,0 +1,96 @@
+name: Release
+
+# Runs on a tag v<version>. A Go module is published by its tag: this checks the tagged commit, asks the public module
+# proxy for the version, so that it is listed, and creates the GitHub release.
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: go1.27.5
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: The tag names the version in the source and the changelog
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          grep -Fqx "const Version = \"${TAG#v}\"" client.go
+          grep -Fqx "## ${TAG#v}" CHANGELOG.md
+
+      - name: Format
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "${unformatted}" ]; then
+            echo "ERROR: not formatted with gofmt:"
+            echo "${unformatted}"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: The module file is tidy
+        run: go mod tidy -diff
+
+      - name: Test
+        run: go test -race -count=1 ./...
+
+  proxy:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: The module proxy serves the version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 30); do
+            if curl -fsS "https://proxy.golang.org/github.com/rakomidev/rakomi-go/@v/${TAG}.info"; then
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "ERROR: proxy.golang.org did not serve ${TAG} within 10 minutes"
+          exit 1
+
+  github-release:
+    needs: proxy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Create the GitHub release for the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "release ${TAG} already exists"
+            exit 0
+          fi
+          PRERELEASE=()
+          if [[ "${TAG}" == *-* ]]; then PRERELEASE=(--prerelease); fi
+          gh release create "${TAG}" "${PRERELEASE[@]}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "${TAG}" \
+            --notes "Go module github.com/rakomidev/rakomi-go ${TAG}. See CHANGELOG.md."

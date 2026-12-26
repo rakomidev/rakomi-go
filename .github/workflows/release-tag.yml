@@ -1,0 +1,123 @@
+name: Release tag
+
+# Creates the annotated release tag v<version> that publish.yml publishes from. It runs on a push to main that
+# changes client.go, where the version is declared, or on a dispatch on main, and tags the commit it runs on. A tag
+# that already exists is never moved or recreated: the run reports it and ends. The first tag of the module is created
+# by a dispatch only: while the repository has no v* tag, a push creates none.
+#
+# The module proxy keeps a version for good once it has served it, so the version and its changelog entry are checked
+# before the tag is created, not only after it.
+#
+# The tag is pushed with a token of the release App (rakomi-sdk-release-push), minted for this repository only
+# with contents: write. A tag pushed with the workflow's own GITHUB_TOKEN would not start publish.yml, and the
+# release-tag-creation ruleset admits only that App to create a v* tag. The App's credentials live in the
+# `release-tag` environment, which admits main only.
+#
+# main moves only through a pull request whose CI is green, so the tagged commit is a tested one.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - client.go
+  workflow_dispatch:
+
+concurrency:
+  group: release-tag
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-tag
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Read the version the module declares
+        id: version
+        env:
+          REF: ${{ github.ref }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "${REF}" != "refs/heads/main" ]; then
+            echo "::error::release tags are created from main only (ref ${REF})"
+            exit 1
+          fi
+          VERSION="$(sed -n 's/^const Version = "\(.*\)"$/\1/p' client.go)"
+          # X.Y.Z, optionally followed by a semver prerelease (e.g. 1.2.3-rc.1).
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::version '${VERSION}' is not a release version"
+            exit 1
+          fi
+          if ! grep -Fqx "## ${VERSION}" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no entry for ${VERSION}"
+            exit 1
+          fi
+          TAGS="$(git ls-remote --tags origin 'refs/tags/v*')"
+          if [ "${EVENT}" = "push" ] && [ -z "${TAGS}" ]; then
+            echo "::notice::the module has no release yet; dispatch this workflow on main to create v${VERSION}"
+            exit 0
+          fi
+          echo "tag=v${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "version ${VERSION}, tag v${VERSION}"
+
+      - name: Mint the release-tag token
+        id: tag-token
+        if: steps.version.outputs.tag != ''
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.RELEASE_TAG_APP_ID }}
+          private-key: ${{ secrets.RELEASE_TAG_APP_PRIVATE_KEY }}
+          owner: rakomidev
+          repositories: rakomi-go
+          permission-contents: write
+
+      - name: Create the annotated release tag on this commit
+        if: steps.version.outputs.tag != ''
+        env:
+          TAG_TOKEN: ${{ steps.tag-token.outputs.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          AUTH_B64="$(printf 'x-access-token:%s' "${TAG_TOKEN}" | base64 | tr -d '\n')"
+          echo "::add-mask::${AUTH_B64}"
+          git config user.name "Rakomi Release Bot"
+          git config user.email "release-bot@rakomi.com"
+          authgit() { git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_B64}" "$@"; }
+          # The commit a tag on the remote peels to; empty when the tag is absent.
+          remote_tag_commit() {
+            authgit ls-remote origin "refs/tags/$1^{}" "refs/tags/$1" \
+              | awk -v t="refs/tags/$1" '$2 == t "^{}" { p = $1 } $2 == t { l = $1 } END { print (p != "" ? p : l) }'
+          }
+          EXISTING="$(remote_tag_commit "${TAG}")"
+          if [ "${EXISTING}" = "${HEAD_SHA}" ]; then
+            echo "${TAG} already exists at ${HEAD_SHA} — nothing to create"
+            exit 0
+          fi
+          if [ -n "${EXISTING}" ]; then
+            echo "::notice::${TAG} already exists at ${EXISTING}; a release tag is never moved. Raise the version to release ${HEAD_SHA}."
+            exit 0
+          fi
+          git tag -a "${TAG}" -m "${TAG}" "${HEAD_SHA}"
+          # A tag push can be answered `! [remote rejected] <tag> -> <tag> (failed)` by a transient GitHub
+          # failure. At most 3 attempts, 15 s apart; before each retry the remote is read: the tag already at
+          # this commit = done, at any other commit = refused. Never forced, a tag is never moved.
+          ATTEMPT=1
+          until authgit push origin "refs/tags/${TAG}"; do
+            if [ "${ATTEMPT}" -ge 3 ]; then echo "::error::${TAG}: push failed ${ATTEMPT} times"; exit 1; fi
+            sleep 15
+            REMOTE="$(remote_tag_commit "${TAG}")" || REMOTE=""
+            if [ "${REMOTE}" = "${HEAD_SHA}" ]; then echo "${TAG} is on the remote at ${HEAD_SHA}"; break; fi
+            if [ -n "${REMOTE}" ]; then echo "::error::${TAG} exists on the remote at another commit"; exit 1; fi
+            ATTEMPT=$((ATTEMPT + 1))
+          done
+          echo "created ${TAG} at ${HEAD_SHA}"

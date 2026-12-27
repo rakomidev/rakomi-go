@@ -1005,6 +1005,55 @@ func TestADocumentHasToFitAndToArriveInTime(t *testing.T) {
 	}
 }
 
+// An answer that keeps arriving byte by byte is never idle: only a limit on the whole request ends it.
+func TestAnAnswerThatArrivesByteByByteEndsAtTheTimeLimit(t *testing.T) {
+	dropped := make(chan struct{}, 8)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Length", "100000")
+		for range 200 {
+			_, err := w.Write([]byte(" "))
+			if err == nil {
+				err = http.NewResponseController(w).Flush()
+			}
+			if err != nil || r.Context().Err() != nil {
+				dropped <- struct{}{}
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}))
+	defer s.Close()
+	client, err := New(Config{Issuer: s.URL, ClientID: "c", Timeout: 300 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := map[string]func() error{
+		"discovery": func() error { _, err := client.Discover(context.Background()); return err },
+		"token": func() error {
+			_, notSent, err := client.post(context.Background(), s.URL+"/token", url.Values{}, client.timeout)
+			if notSent {
+				t.Error("a request that was answered counts as not sent")
+			}
+			return err
+		},
+	}
+	for name, call := range calls {
+		start := time.Now()
+		if err := call(); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+		if took := time.Since(start); took > 4*time.Second {
+			t.Errorf("%s: %s", name, took)
+		}
+		select {
+		case <-dropped:
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s: the connection stayed open", name)
+		}
+	}
+}
+
 // ── what is shown ────────────────────────────────────────────────────────────────────────────────────────────────
 
 func TestNoValueShowsASecret(t *testing.T) {
